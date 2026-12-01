@@ -110,7 +110,6 @@ def backfill_legacy_documents(user_email: str) -> list[dict]:
     chunks_stream = (
         db.collection("document_chunks")
         .where(filter=FieldFilter("user_email", "==", user_email))
-        .limit(500)
         .stream()
     )
 
