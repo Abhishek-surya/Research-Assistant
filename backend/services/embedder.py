@@ -1,90 +1,91 @@
+"""Embedding service powered by Google Gemini Embeddings API.
+
+Uses gemini-embedding-001 with Matryoshka truncation to 384 dimensions so it
+matches the existing Firestore vector index while keeping local RAM at 0 MB.
 """
-Embedding service using HuggingFace Serverless Inference API.
-Uses the official huggingface_hub client for better reliability.
-Output dimensionality: 384
-"""
+import logging
+import math
 import os
 import time
-from huggingface_hub import InferenceClient
-from dotenv import load_dotenv
+from google.genai import types
+from services.gemini_client import get_gemini_client
 
-_env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '.env')
-_client = None
+logger = logging.getLogger(__name__)
 
-def _get_client():
-    global _client
-    if _client is None:
-        load_dotenv(dotenv_path=_env_path, override=True)
-        hf_token = os.environ.get("HF_API_TOKEN", "").strip()
-        _client = InferenceClient(
-            model="sentence-transformers/all-MiniLM-L6-v2",
-            token=hf_token if hf_token and hf_token != "your_hf_token_here" else None
-        )
-    return _client
+EMBEDDING_MODEL = os.environ.get("GEMINI_EMBEDDING_MODEL", "gemini-embedding-001")
+EMBEDDING_DIMENSIONS = 384
+MAX_RETRIES = 4
 
-def _embed_with_retry(text_or_texts):
-    client = _get_client()
-    
-    for attempt in range(5):
+
+def _l2_normalize(vector: list[float]) -> list[float]:
+    """Normalize truncated Matryoshka vectors for accurate cosine similarity."""
+    norm = math.sqrt(sum(v * v for v in vector))
+    if norm == 0.0:
+        return vector
+    return [float(v / norm) for v in vector]
+
+
+def _is_retryable_error(err: Exception) -> bool:
+    msg = str(err).lower()
+    non_retryable = ("400", "401", "403", "404", "api_key", "permission_denied", "invalid_argument")
+    if any(token in msg for token in non_retryable):
+        return False
+    retryable = ("429", "500", "502", "503", "504", "resource_exhausted", "unavailable", "timeout", "deadline")
+    return any(token in msg for token in retryable)
+
+
+def _embed_with_retry(contents: str | list[str], task_type: str) -> list[list[float]]:
+    client = get_gemini_client()
+    config = types.EmbedContentConfig(
+        output_dimensionality=EMBEDDING_DIMENSIONS,
+        task_type=task_type,
+    )
+
+    last_error: Exception | None = None
+    for attempt in range(MAX_RETRIES):
         try:
-            # feature_extraction returns the vectors directly
-            embeddings = client.feature_extraction(text_or_texts)
-            print(f"[EMBEDDER] HuggingFace embedding generated successfully.")
-            return embeddings
-        except Exception as e:
-            err_msg = str(e)
-            if "503" in err_msg or "loading" in err_msg.lower():
-                print(f"[EMBEDDER] Model is loading... waiting 15s (Attempt {attempt+1}/5)")
-                time.sleep(15)
-                continue
-            elif "429" in err_msg or "rate limit" in err_msg.lower():
-                print(f"[EMBEDDER] Rate limited. Waiting 10s...")
-                time.sleep(10)
-                continue
-            else:
-                print(f"[EMBEDDER] Error: {err_msg}")
-                raise e
-    raise Exception("HuggingFace Inference failed after maximum retries.")
+            response = client.models.embed_content(
+                model=EMBEDDING_MODEL,
+                contents=contents,
+                config=config,
+            )
+            if not response.embeddings:
+                raise ValueError("Gemini API returned empty embeddings list.")
+            return [_l2_normalize(list(item.values)) for item in response.embeddings]
+        except Exception as exc:
+            last_error = exc
+            if not _is_retryable_error(exc) or attempt == MAX_RETRIES - 1:
+                logger.error("[EMBEDDER] Embedding failed (%s): %s", type(exc).__name__, exc)
+                raise
+            delay = min(2 ** (attempt + 1), 16)
+            logger.warning(
+                "[EMBEDDER] Transient error (attempt %d/%d), retrying in %ds: %s",
+                attempt + 1,
+                MAX_RETRIES,
+                delay,
+                exc,
+            )
+            time.sleep(delay)
+
+    raise RuntimeError(f"Embedding failed after retries: {last_error}")
 
 
-def generate_embedding(text: str) -> list[float]:
-    """
-    Generate a 384-dimensional vector embedding.
-    """
-    if not text:
+def generate_embedding(text: str, task_type: str = "RETRIEVAL_QUERY") -> list[float]:
+    """Generate a normalized 384-dimensional vector embedding for a single text."""
+    cleaned = (text or "").strip()
+    if not cleaned:
         return []
-    
-    result = _embed_with_retry(text)
-    
-    # Ensure result is a list of floats (not numpy types)
-    import numpy as np
-    if hasattr(result, "tolist"):
-        data = result.tolist()
-    else:
-        data = result
-        
-    # If it's a list of lists, take the first one
-    if isinstance(data, list) and len(data) > 0 and isinstance(data[0], list):
-        data = data[0]
-        
-    # Force convert every item to standard python float
-    return [float(x) for x in data]
+
+    vectors = _embed_with_retry(cleaned, task_type=task_type)
+    return vectors[0] if vectors else []
 
 
-def generate_embeddings_batch(texts: list[str]) -> list[list[float]]:
-    """
-    Generate batch vector embeddings for exactly 384 dimensions.
-    """
+def generate_embeddings_batch(
+    texts: list[str], task_type: str = "RETRIEVAL_DOCUMENT"
+) -> list[list[float]]:
+    """Generate normalized 384-dimensional vector embeddings for a batch of texts."""
     if not texts:
         return []
-        
-    result = _embed_with_retry(texts)
-    
-    # Ensure result is a list of lists of standard python floats
-    import numpy as np
-    if hasattr(result, "tolist"):
-        data = result.tolist()
-    else:
-        data = result
-        
-    return [[float(x) for x in sublist] for sublist in data]
+
+    sanitized = [t.strip() if t and t.strip() else " " for t in texts]
+    return _embed_with_retry(sanitized, task_type=task_type)

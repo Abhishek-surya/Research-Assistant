@@ -1,32 +1,41 @@
-from fastapi import APIRouter, HTTPException, Header
-import os
+"""Background job trigger endpoint secured via CRON_SECRET."""
 import logging
+import os
+
+from fastapi import APIRouter, Header, HTTPException
+from fastapi.concurrency import run_in_threadpool
+
 from services.embedding_scheduler import process_pending_chunks
 
 router = APIRouter(tags=["Jobs"])
 logger = logging.getLogger(__name__)
 
-# Simple security: You can set a CRON_SECRET in your environment variables
-# If not set, it will allow the request but will log a warning
-CRON_SECRET = os.environ.get("CRON_SECRET", None)
 
 @router.post("/jobs/process-embeddings")
-async def trigger_embedding_job(x_job_token: str = Header(None)):
-    """
-    Endpoint to trigger the embedding process manually or via external cron.
-    """
-    if CRON_SECRET and x_job_token != CRON_SECRET:
-        logger.warning("Unauthorized attempt to trigger embedding job.")
-        raise HTTPException(status_code=403, detail="Unauthorized")
+async def trigger_embedding_job(x_job_token: str | None = Header(None)):
+    """Trigger pending chunk embedding manually or via external cron."""
+    cron_secret = os.environ.get("CRON_SECRET", "").strip()
+    allow_unauth = os.environ.get("ALLOW_UNAUTH_JOBS", "").lower() == "true"
+
+    if cron_secret:
+        if x_job_token != cron_secret:
+            logger.warning("Unauthorized attempt to trigger embedding job.")
+            raise HTTPException(status_code=403, detail="Unauthorized")
+    elif not allow_unauth:
+        logger.warning("Embedding job rejected because CRON_SECRET is not configured.")
+        raise HTTPException(
+            status_code=403,
+            detail="CRON_SECRET is not configured on the server.",
+        )
 
     try:
         logger.info("External trigger received for embedding job.")
-        result = process_pending_chunks()
+        result = await run_in_threadpool(process_pending_chunks)
         return {
             "status": "success",
             "message": "Embedding job completed",
-            "data": result
+            "data": result,
         }
-    except Exception as e:
+    except Exception as exc:
         logger.exception("Error during embedding job execution")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=str(exc))

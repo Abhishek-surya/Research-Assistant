@@ -1,15 +1,26 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { signInWithPopup } from 'firebase/auth';
 import { auth, googleProvider } from '../../config/firebase';
-import { Sparkles, LogIn } from 'lucide-react';
+import { Sparkles, LogIn, Loader2, AlertCircle } from 'lucide-react';
 
 const Login = () => {
+  const [signingIn, setSigningIn] = useState(false);
+  const [errorMsg, setErrorMsg] = useState('');
+
   const handleGoogleSignIn = async () => {
+    setSigningIn(true);
+    setErrorMsg('');
     try {
       await signInWithPopup(auth, googleProvider);
     } catch (error) {
-      console.error("Error signing in with Google:", error);
-      alert("Failed to sign in. Have you enabled Google Auth in the Firebase Console?");
+      console.error('Error signing in with Google:', error);
+      setErrorMsg(
+        error?.code === 'auth/popup-closed-by-user'
+          ? 'Sign-in popup was closed. Please try again.'
+          : 'Failed to sign in with Google. Please check your popup blocker and try again.'
+      );
+    } finally {
+      setSigningIn(false);
     }
   };
 
@@ -18,16 +29,37 @@ const Login = () => {
       <div className="login-box glass-panel">
         <div className="login-header">
           <div className="logo-pulse">
-            <Sparkles size={48} color="white" />
+            <Sparkles size={36} color="white" />
           </div>
           <h1>AI Research Assistant</h1>
-          <p>Login to explore your documents and start chatting with your AI assistant.</p>
+          <p>
+            Upload PDFs, text notes, or web articles and get grounded answers with verified citations.
+          </p>
         </div>
-        
-        <button className="google-btn" onClick={handleGoogleSignIn}>
-          <img src="https://www.gstatic.com/firebasejs/ui/2.0.0/images/auth/google.svg" alt="Google logo" className="google-icon" />
-          <span>Sign in with Google</span>
-          <LogIn size={20} className="login-icon" />
+
+        {errorMsg && (
+          <div className="login-error" role="alert">
+            <AlertCircle size={16} />
+            <span>{errorMsg}</span>
+          </div>
+        )}
+
+        <button
+          className="google-btn"
+          onClick={handleGoogleSignIn}
+          disabled={signingIn}
+        >
+          {signingIn ? (
+            <Loader2 size={20} className="spin" />
+          ) : (
+            <img
+              src="https://www.gstatic.com/firebasejs/ui/2.0.0/images/auth/google.svg"
+              alt="Google logo"
+              className="google-icon"
+            />
+          )}
+          <span>{signingIn ? 'Signing in...' : 'Sign in with Google'}</span>
+          {!signingIn && <LogIn size={18} className="login-icon" />}
         </button>
       </div>
     </div>

@@ -1,93 +1,155 @@
-import React from 'react';
-import { MessageSquarePlus, MessageSquare, LogOut, Loader2, Trash2 } from 'lucide-react';
+import React, { useState } from 'react';
+import {
+  MessageSquarePlus,
+  MessageSquare,
+  LogOut,
+  Loader2,
+  Trash2,
+  X,
+  Check,
+} from 'lucide-react';
 import { auth } from '../../config/firebase';
 import { signOut } from 'firebase/auth';
 import DocumentWidget from './DocumentWidget';
 
-const Sidebar = ({ user, refreshTrigger, chatSessions, sessionsLoading, activeSessionId, onSelectSession, onNewChat, onDeleteSession }) => {
+const Sidebar = ({
+  user,
+  refreshTrigger,
+  chatSessions,
+  sessionsLoading,
+  activeSessionId,
+  activeAttachmentFilename,
+  isOpen,
+  onClose,
+  onSelectSession,
+  onNewChat,
+  onDeleteSession,
+  onSelectDocument,
+  onNotify,
+}) => {
+  const [confirmDeleteId, setConfirmDeleteId] = useState(null);
+  const [avatarBroken, setAvatarBroken] = useState(false);
+
   const handleLogout = () => {
     signOut(auth);
   };
 
-  return (
-    <div className="sidebar glass-panel">
-      <button className="new-chat-btn primary" onClick={onNewChat}>
-        <MessageSquarePlus size={20} />
-        <span>New Chat</span>
-      </button>
+  const initials = (user?.displayName || user?.email || 'U')
+    .trim()
+    .charAt(0)
+    .toUpperCase();
 
+  return (
+    <aside className={`sidebar glass-panel ${isOpen ? 'sidebar--open' : ''}`}>
+      <div className="sidebar-top">
+        <button className="new-chat-btn primary" onClick={onNewChat}>
+          <MessageSquarePlus size={18} />
+          <span>New Chat</span>
+        </button>
+        <button
+          type="button"
+          className="sidebar-close-btn"
+          onClick={onClose}
+          aria-label="Close sidebar"
+        >
+          <X size={18} />
+        </button>
+      </div>
+
+      <div className="sidebar-section-label">Recent Chats</div>
       <div className="history-list">
         {sessionsLoading ? (
-          <div style={{ display: 'flex', justifyContent: 'center', padding: '16px' }}>
+          <div className="sidebar-loader">
             <Loader2 size={18} className="spin" />
           </div>
         ) : chatSessions.length === 0 ? (
-          <p style={{ fontSize: '0.78rem', color: 'var(--text-muted)', padding: '8px 12px' }}>
-            No past chats yet.
-          </p>
+          <p className="empty-sidebar-text">No past chats yet.</p>
         ) : (
-          chatSessions.map((session) => (
-            <div
-              key={session.session_id}
-              className={`history-item ${session.session_id === activeSessionId ? 'active' : ''}`}
-              onClick={() => onSelectSession(session.session_id)}
-              title={session.title}
-            >
-              <MessageSquare size={16} style={{ flexShrink: 0 }} />
-              <span style={{
-                overflow: 'hidden',
-                textOverflow: 'ellipsis',
-                whiteSpace: 'nowrap',
-                flex: 1
-              }}>
-                {session.title}
-              </span>
-              <button 
-                className="delete-session-btn"
-                title="Delete Session"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onDeleteSession(session.session_id);
-                }}
-                style={{
-                  background: 'transparent',
-                  border: 'none',
-                  color: 'var(--text-muted, #888)',
-                  cursor: 'pointer',
-                  display: 'flex',
-                  alignItems: 'center',
-                  padding: '4px',
-                  borderRadius: '4px'
-                }}
-                onMouseOver={(e) => e.currentTarget.style.color = 'var(--text-color, #fff)'}
-                onMouseOut={(e) => e.currentTarget.style.color = 'var(--text-muted, #888)'}
+          chatSessions.map((session) => {
+            const isConfirming = confirmDeleteId === session.session_id;
+            return (
+              <div
+                key={session.session_id}
+                className={`history-item ${session.session_id === activeSessionId ? 'active' : ''}`}
+                onClick={() => onSelectSession(session.session_id)}
+                title={session.title}
               >
-                <Trash2 size={14} />
-              </button>
-            </div>
-          ))
+                <MessageSquare size={15} className="history-icon" />
+                <span className="history-title">{session.title}</span>
+
+                {isConfirming ? (
+                  <div
+                    className="inline-confirm"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <button
+                      type="button"
+                      className="confirm-yes"
+                      title="Confirm delete"
+                      onClick={() => {
+                        setConfirmDeleteId(null);
+                        onDeleteSession(session.session_id);
+                      }}
+                    >
+                      <Check size={13} />
+                    </button>
+                    <button
+                      type="button"
+                      className="confirm-no"
+                      title="Cancel"
+                      onClick={() => setConfirmDeleteId(null)}
+                    >
+                      <X size={13} />
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    className="delete-session-btn"
+                    title="Delete chat"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setConfirmDeleteId(session.session_id);
+                    }}
+                  >
+                    <Trash2 size={14} />
+                  </button>
+                )}
+              </div>
+            );
+          })
         )}
       </div>
 
-      <DocumentWidget refreshTrigger={refreshTrigger} />
+      <DocumentWidget
+        refreshTrigger={refreshTrigger}
+        activeAttachmentFilename={activeAttachmentFilename}
+        onSelectDocument={onSelectDocument}
+        onNotify={onNotify}
+      />
 
       <div className="user-profile-block">
         <div className="user-info">
-          <img
-            src={user?.photoURL || 'https://www.gravatar.com/avatar/00000000000000000000000000000000?d=mp&f=y'}
-            alt="Profile"
-            className="profile-pic"
-          />
+          {user?.photoURL && !avatarBroken ? (
+            <img
+              src={user.photoURL}
+              alt={user?.displayName || 'User'}
+              className="profile-pic"
+              onError={() => setAvatarBroken(true)}
+            />
+          ) : (
+            <div className="profile-avatar-fallback">{initials}</div>
+          )}
           <div className="user-details">
             <span className="user-name">{user?.displayName || 'User'}</span>
             <span className="user-email">{user?.email}</span>
           </div>
         </div>
         <button className="logout-btn" onClick={handleLogout} title="Sign Out">
-          <LogOut size={18} />
+          <LogOut size={17} />
         </button>
       </div>
-    </div>
+    </aside>
   );
 };
 
