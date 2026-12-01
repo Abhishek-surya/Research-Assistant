@@ -1,62 +1,67 @@
-import os
 import logging
-from datetime import datetime
+import os
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+
 from dotenv import load_dotenv
-
-# Load .env without overriding existing OS env vars (like Render production vars)
-env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), '.env')
-load_dotenv(dotenv_path=env_path)
-
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from api.routes import upload, documents, scrape, chat, history, jobs
+env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+load_dotenv(dotenv_path=env_path)
+
+from api.routes import chat, documents, history, jobs, scrape, upload
 from core.firebase import init_firebase
 
-# Configure logging for production
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s"
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
 logger = logging.getLogger(__name__)
 
+DEFAULT_ORIGINS = [
+    "https://ai-research-assistant-3d978.web.app",
+    "https://ai-research-assistant-3d978.firebaseapp.com",
+    "http://localhost:5173",
+    "http://localhost:3000",
+]
+extra_origins = [
+    o.strip()
+    for o in os.environ.get("CORS_ORIGINS", "").split(",")
+    if o.strip()
+]
+ALLOWED_ORIGINS = list(dict.fromkeys(DEFAULT_ORIGINS + extra_origins))
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Startup: Initialize critical services
-    print("🚀 [STARTUP] Initializing AI Research Assistant Backend...")
+    logger.info("Initializing AI Research Assistant Backend...")
     try:
         init_firebase()
-        logger.info("✅ Firebase initialized successfully.")
-    except Exception as e:
-        logger.error(f"❌ Failed to initialize Firebase: {e}")
-    
+        logger.info("Firebase initialized successfully.")
+    except Exception as exc:
+        logger.error("Failed to initialize Firebase: %s", exc)
+
     yield
-    # Shutdown logic
-    logger.info("🛑 [SHUTDOWN] Application shutting down.")
+    logger.info("Application shutting down.")
+
 
 app = FastAPI(
     title="AI Research Assistant API",
     description="Production-ready FastAPI backend",
-    lifespan=lifespan
+    lifespan=lifespan,
 )
 
-# Configure CORS with specific production origins
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "https://ai-research-assistant-3d978.web.app",
-        "https://ai-research-assistant-3d978.firebaseapp.com",
-        "http://localhost:5173",
-        "http://localhost:3000",
-    ],
+    allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-# Set Cross-Origin-Opener-Policy for Auth/Popup compatibility
+
 @app.middleware("http")
 async def add_security_headers(request: Request, call_next):
     response = await call_next(request)
@@ -64,7 +69,7 @@ async def add_security_headers(request: Request, call_next):
     response.headers["Cross-Origin-Embedder-Policy"] = "unsafe-none"
     return response
 
-# Routes
+
 app.include_router(upload.router, prefix="/api")
 app.include_router(documents.router, prefix="/api")
 app.include_router(scrape.router, prefix="/api")
@@ -72,34 +77,37 @@ app.include_router(chat.router, prefix="/api")
 app.include_router(history.router, prefix="/api")
 app.include_router(jobs.router, prefix="/api")
 
+
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
-    origin = request.headers.get("origin", "*")
-    logger.exception(f"Unhandled error on {request.method} {request.url}: {exc}")
+    origin = request.headers.get("origin", "")
+    logger.exception("Unhandled error on %s %s: %s", request.method, request.url, exc)
+    headers = {}
+    if origin in ALLOWED_ORIGINS:
+        headers = {
+            "Access-Control-Allow-Origin": origin,
+            "Access-Control-Allow-Credentials": "true",
+        }
     return JSONResponse(
         status_code=500,
         content={"detail": "Internal server error. Please check backend logs."},
-        headers={
-            "Access-Control-Allow-Origin": origin,
-            "Access-Control-Allow-Credentials": "true",
-        },
+        headers=headers,
     )
+
 
 @app.get("/")
 async def health_check():
-    """
-    Standard health check endpoint for Render/Cloudflare.
-    """
-    logger.info("💓 Health check received at /")
+    """Health check endpoint for Render / Vultr / Uptime monitors."""
     return {
         "status": "healthy",
         "service": "AI Research Assistant API",
-        "utc_time": datetime.utcnow().isoformat()
+        "utc_time": datetime.now(timezone.utc).isoformat(),
     }
+
 
 if __name__ == "__main__":
     import uvicorn
-    # Use $PORT from environment (default to 10000 for local/Render default)
+
     port = int(os.environ.get("PORT", 10000))
-    logger.info(f"Starting server on port {port}")
+    logger.info("Starting server on port %s", port)
     uvicorn.run(app, host="0.0.0.0", port=port)

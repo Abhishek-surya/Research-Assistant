@@ -1,34 +1,24 @@
+"""Chat session history endpoints."""
 from fastapi import APIRouter, Depends, HTTPException
-from api.deps import verify_token
+from fastapi.concurrency import run_in_threadpool
 from firebase_admin import firestore
 from google.cloud.firestore_v1.base_query import FieldFilter
+
+from api.deps import verify_token
 
 router = APIRouter()
 
 
-@router.get("/chats")
-async def get_chat_sessions(user_token: dict = Depends(verify_token)):
-    """
-    Return the list of unique chat sessions for the user,
-    ordered by most recent first. Each session has:
-      - session_id
-      - title  (first message's text, trimmed)
-      - timestamp (of the most recent message in that session)
-    """
-    user_email = user_token.get("email")
-    if not user_email:
-        raise HTTPException(status_code=400, detail="User email not found in token")
-
+def _get_sessions_sync(user_email: str) -> list[dict]:
     db = firestore.client()
     docs = (
         db.collection("chat_history")
         .where(filter=FieldFilter("user_email", "==", user_email))
         .order_by("timestamp", direction=firestore.Query.DESCENDING)
-        .limit(50)
+        .limit(100)
         .stream()
     )
 
-    # Deduplicate: keep only the first (latest) doc per session_id
     seen: set[str] = set()
     sessions = []
     for doc in docs:
@@ -37,31 +27,24 @@ async def get_chat_sessions(user_token: dict = Depends(verify_token)):
         if sid and sid not in seen:
             seen.add(sid)
             ts = data.get("timestamp")
-            sessions.append({
-                "session_id": sid,
-                "title": data.get("title", "Untitled Chat"),
-                "timestamp": ts.isoformat() if hasattr(ts, "isoformat") else str(ts),
-            })
+            sessions.append(
+                {
+                    "session_id": sid,
+                    "title": data.get("title", "Untitled Chat"),
+                    "timestamp": ts.isoformat() if hasattr(ts, "isoformat") else str(ts),
+                }
+            )
+    return sessions
 
-    return {"sessions": sessions}
 
-
-@router.get("/chats/{session_id}")
-async def get_session_messages(session_id: str, user_token: dict = Depends(verify_token)):
-    """
-    Return all Q&A turns for a given session_id, ordered oldest first.
-    """
-    user_email = user_token.get("email")
-    if not user_email:
-        raise HTTPException(status_code=400, detail="User email not found in token")
-
+def _get_messages_sync(user_email: str, session_id: str) -> list[dict]:
     db = firestore.client()
     docs = (
         db.collection("chat_history")
         .where(filter=FieldFilter("user_email", "==", user_email))
         .where(filter=FieldFilter("session_id", "==", session_id))
         .order_by("timestamp", direction=firestore.Query.DESCENDING)
-        .limit(20)
+        .limit(50)
         .stream()
     )
 
@@ -69,27 +52,21 @@ async def get_session_messages(session_id: str, user_token: dict = Depends(verif
     for doc in docs:
         data = doc.to_dict()
         ts = data.get("timestamp")
-        messages.append({
-            "query": data.get("query", ""),
-            "reply": data.get("reply", ""),
-            "sources": data.get("sources", []),
-            "attachment": data.get("attachment"),
-            "timestamp": ts.isoformat() if hasattr(ts, "isoformat") else str(ts),
-        })
+        messages.append(
+            {
+                "query": data.get("query", ""),
+                "reply": data.get("reply", ""),
+                "sources": data.get("sources", []),
+                "attachment": data.get("attachment"),
+                "timestamp": ts.isoformat() if hasattr(ts, "isoformat") else str(ts),
+            }
+        )
 
-    # Reverse to restore chronological order (oldest first)
     messages.reverse()
-    return {"messages": messages}
+    return messages
 
-@router.delete("/chats/{session_id}")
-async def delete_chat_session(session_id: str, user_token: dict = Depends(verify_token)):
-    """
-    Delete all Q&A turns for a given session_id.
-    """
-    user_email = user_token.get("email")
-    if not user_email:
-        raise HTTPException(status_code=400, detail="User email not found in token")
 
+def _delete_session_sync(user_email: str, session_id: str) -> int:
     db = firestore.client()
     docs = (
         db.collection("chat_history")
@@ -103,8 +80,40 @@ async def delete_chat_session(session_id: str, user_token: dict = Depends(verify
     for doc in docs:
         batch.delete(doc.reference)
         count += 1
-    
-    if count > 0:
-        batch.commit()
+        if count % 400 == 0:
+            batch.commit()
+            batch = db.batch()
 
+    if count % 400 != 0:
+        batch.commit()
+    return count
+
+
+@router.get("/chats")
+async def get_chat_sessions(user_token: dict = Depends(verify_token)):
+    user_email = user_token.get("email")
+    if not user_email:
+        raise HTTPException(status_code=400, detail="User email not found in token")
+
+    sessions = await run_in_threadpool(_get_sessions_sync, user_email)
+    return {"sessions": sessions}
+
+
+@router.get("/chats/{session_id}")
+async def get_session_messages(session_id: str, user_token: dict = Depends(verify_token)):
+    user_email = user_token.get("email")
+    if not user_email:
+        raise HTTPException(status_code=400, detail="User email not found in token")
+
+    messages = await run_in_threadpool(_get_messages_sync, user_email, session_id)
+    return {"messages": messages}
+
+
+@router.delete("/chats/{session_id}")
+async def delete_chat_session(session_id: str, user_token: dict = Depends(verify_token)):
+    user_email = user_token.get("email")
+    if not user_email:
+        raise HTTPException(status_code=400, detail="User email not found in token")
+
+    count = await run_in_threadpool(_delete_session_sync, user_email, session_id)
     return {"message": f"Deleted {count} messages for session {session_id}"}

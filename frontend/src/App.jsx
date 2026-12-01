@@ -6,25 +6,39 @@ import './App.css';
 import Sidebar from './components/layout/Sidebar';
 import ChatArea from './components/chat/ChatArea';
 import Login from './components/auth/Login';
-
-const WELCOME_MSG = {
-  id: 'welcome',
-  sender: 'ai',
-  text: 'Hello! I am your AI Research Assistant. How can I help you explore your documents today?'
-};
+import ToastContainer from './components/ui/ToastContainer';
 
 function App() {
   const [user, setUser] = useState(null);
   const [loading, setLoading] = useState(true);
   const [refreshTrigger, setRefreshTrigger] = useState(0);
 
-  // Chat state
-  const [messages, setMessages] = useState([WELCOME_MSG]);
+  // Chat & navigation state
+  const [messages, setMessages] = useState([]);
   const [activeSessionId, setActiveSessionId] = useState(null);
-
-  // Sidebar history
   const [chatSessions, setChatSessions] = useState([]);
   const [sessionsLoading, setSessionsLoading] = useState(false);
+  const [messagesLoading, setMessagesLoading] = useState(false);
+  const [isSending, setIsSending] = useState(false);
+
+  // Mobile drawer & selected document from Knowledge Base
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [attachment, setAttachment] = useState(null);
+
+  // Toast notifications
+  const [toasts, setToasts] = useState([]);
+
+  const addToast = useCallback((message, type = 'info') => {
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    setToasts((prev) => [...prev, { id, message, type }]);
+    setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 4500);
+  }, []);
+
+  const dismissToast = useCallback((id) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
 
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
@@ -34,14 +48,13 @@ function App() {
     return () => unsubscribe();
   }, []);
 
-  // Fetch the list of past sessions whenever the user logs in
   const fetchSessions = useCallback(async () => {
     if (!auth.currentUser) return;
     setSessionsLoading(true);
     try {
       const token = await auth.currentUser.getIdToken();
       const res = await fetch(`${API_BASE_URL}/chats`, {
-        headers: { 'Authorization': `Bearer ${token}` }
+        headers: { Authorization: `Bearer ${token}` },
       });
       if (!res.ok) throw new Error('Failed to fetch sessions');
       const data = await res.json();
@@ -57,147 +70,232 @@ function App() {
     if (user) fetchSessions();
   }, [user, fetchSessions]);
 
-  // Load messages for an old session when user clicks sidebar item
   const handleSelectSession = async (sessionId) => {
+    setSidebarOpen(false);
     if (sessionId === activeSessionId) return;
-    setSessionsLoading(true);
-    // Clear screen while loading
+    setMessagesLoading(true);
     setMessages([]);
     try {
       const token = await auth.currentUser.getIdToken();
       const res = await fetch(`${API_BASE_URL}/chats/${sessionId}`, {
-        headers: { 'Authorization': `Bearer ${token}` }
+        headers: { Authorization: `Bearer ${token}` },
       });
       if (!res.ok) throw new Error('Failed to load session');
       const data = await res.json();
 
-      // Reconstruct messages array from Q&A turns
       const loaded = [];
       (data.messages || []).forEach((turn, idx) => {
-        loaded.push({ 
-          id: `${sessionId}-q-${idx}`, 
-          sender: 'user', 
+        loaded.push({
+          id: `${sessionId}-q-${idx}`,
+          sender: 'user',
           text: turn.query || '',
-          attachment: turn.attachment || null 
+          attachment: turn.attachment || null,
         });
-        loaded.push({ 
-          id: `${sessionId}-a-${idx}`, 
-          sender: 'ai', 
+        loaded.push({
+          id: `${sessionId}-a-${idx}`,
+          sender: 'ai',
           text: turn.reply || 'No response recorded.',
           contextChunks: turn.sources || [],
-          isLoading: false 
+          isLoading: false,
         });
       });
 
-      setMessages(loaded.length > 0 ? loaded : [WELCOME_MSG]);
+      setMessages(loaded);
       setActiveSessionId(sessionId);
     } catch (err) {
       console.error('Failed to load session messages:', err);
-      setMessages([WELCOME_MSG]);
+      addToast('Could not load conversation history.', 'error');
     } finally {
-      setSessionsLoading(false);
+      setMessagesLoading(false);
     }
   };
 
-  // Start a brand new chat
   const handleNewChat = () => {
-    setMessages([WELCOME_MSG]);
+    setMessages([]);
     setActiveSessionId(null);
+    setAttachment(null);
+    setSidebarOpen(false);
   };
 
-  // Delete a chat session
   const handleDeleteSession = async (sessionId) => {
     try {
       const token = await auth.currentUser.getIdToken();
       const response = await fetch(`${API_BASE_URL}/chats/${sessionId}`, {
         method: 'DELETE',
-        headers: { 'Authorization': `Bearer ${token}` }
+        headers: { Authorization: `Bearer ${token}` },
       });
       if (!response.ok) {
         throw new Error('Failed to delete session');
       }
-      
-      // Update UI state
-      setChatSessions(prev => prev.filter(s => s.session_id !== sessionId));
-      
-      // Clear chat window if the active session is deleted
+
+      setChatSessions((prev) => prev.filter((s) => s.session_id !== sessionId));
+
       if (activeSessionId === sessionId) {
-        setMessages([WELCOME_MSG]);
+        setMessages([]);
         setActiveSessionId(null);
       }
+      addToast('Chat deleted.', 'success');
     } catch (err) {
       console.error('Failed to delete session:', err);
+      addToast('Could not delete chat session.', 'error');
     }
   };
 
-  const handleSendMessage = async (text, attachment = null) => {
-    const userMsg = {
-      id: Date.now().toString(),
-      sender: 'user',
-      text: text || '',
-      attachment: attachment ? { name: attachment.name, type: attachment.type } : null
-    };
+  const handleSelectDocument = (doc) => {
+    if (doc.status !== 'ready') {
+      addToast(
+        doc.status === 'processing'
+          ? 'This document is still indexing. Please wait a moment.'
+          : 'This document failed indexing. Retry embedding first.',
+        'info'
+      );
+      return;
+    }
+    setAttachment({
+      name: doc.name || doc.filename,
+      filename: doc.filename,
+      type: doc.type === 'web' ? 'link' : 'file',
+      url: doc.source_url || null,
+      text: null,
+    });
+    setSidebarOpen(false);
+    addToast(`Focused "${doc.name || doc.filename}" in chat.`, 'info');
+  };
 
-    setMessages(prev => [...prev, userMsg]);
-
-    const loadingId = (Date.now() + 1).toString();
-    setMessages(prev => [...prev, { id: loadingId, sender: 'ai', text: 'Searching knowledge base...', isLoading: true }]);
-
+  const sendChatRequest = async (text, msgAttachment, loadingId) => {
+    setIsSending(true);
     try {
       const token = await auth.currentUser.getIdToken();
       const response = await fetch(`${API_BASE_URL}/chat`, {
         method: 'POST',
         headers: {
-          'Authorization': `Bearer ${token}`,
-          'Content-Type': 'application/json'
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ 
-          message: text || '', 
+        body: JSON.stringify({
+          message: text || '',
           session_id: activeSessionId,
-          active_context: attachment ? attachment.text : null,
-          attachment_meta: attachment ? { 
-            name: attachment.name, 
-            type: attachment.type,
-            filename: attachment.filename || attachment.name  // Use real Firestore filename for URL scrapes
-          } : null
-        })
+          active_context: msgAttachment ? msgAttachment.text : null,
+          attachment_meta: msgAttachment
+            ? {
+                name: msgAttachment.name,
+                type: msgAttachment.type,
+                filename: msgAttachment.filename || msgAttachment.name,
+              }
+            : null,
+        }),
       });
 
-      const data = await response.json();
-
-      if (!response.ok) {
-        throw new Error(data.detail || 'Failed to fetch response');
+      let data = {};
+      try {
+        data = await response.json();
+      } catch {
+        data = {};
       }
 
-      // Persist the session_id returned by the backend
+      if (!response.ok) {
+        throw new Error(data.detail || `Server error (${response.status})`);
+      }
+
       if (data.session_id && !activeSessionId) {
         setActiveSessionId(data.session_id);
         fetchSessions();
       }
 
-      setMessages(prev => prev.map(msg =>
-        msg.id === loadingId
-          ? {
-              id: loadingId,
-              sender: 'ai',
-              text: data.reply,
-              contextChunks: data.context_chunks || [],
-              isLoading: false // Explicitly kill loading state
-            }
-          : msg
-      ));
+      setMessages((prev) =>
+        prev.map((msg) =>
+          msg.id === loadingId
+            ? {
+                id: loadingId,
+                sender: 'ai',
+                text: data.reply,
+                contextChunks: data.context_chunks || [],
+                isLoading: false,
+                isError: false,
+              }
+            : msg
+        )
+      );
+      return true;
     } catch (error) {
       console.error('Chat error:', error);
-      setMessages(prev => prev.map(msg =>
-        msg.id === loadingId
-          ? { id: loadingId, sender: 'ai', text: `Error: ${error.message}`, isLoading: false }
-          : msg
-      ));
+      setMessages((prev) =>
+        prev.map((msg) =>
+          msg.id === loadingId
+            ? {
+                id: loadingId,
+                sender: 'ai',
+                text: error.message || 'Something went wrong while generating a response.',
+                isLoading: false,
+                isError: true,
+                retryPayload: { text, attachment: msgAttachment },
+              }
+            : msg
+        )
+      );
+      return false;
+    } finally {
+      setIsSending(false);
     }
   };
 
+  const handleSendMessage = async (text, msgAttachment = null) => {
+    if (isSending) return false;
+
+    const userMsg = {
+      id: `${Date.now()}`,
+      sender: 'user',
+      text: text || '',
+      attachment: msgAttachment
+        ? {
+            name: msgAttachment.name,
+            type: msgAttachment.type,
+            filename: msgAttachment.filename,
+          }
+        : null,
+    };
+
+    const loadingId = `${Date.now() + 1}`;
+    setMessages((prev) => [
+      ...prev,
+      userMsg,
+      {
+        id: loadingId,
+        sender: 'ai',
+        text: msgAttachment
+          ? `Analyzing ${msgAttachment.name}`
+          : 'Searching knowledge base',
+        isLoading: true,
+      },
+    ]);
+
+    return sendChatRequest(text, msgAttachment, loadingId);
+  };
+
+  const handleRetryMessage = async (errorMsgId, retryPayload) => {
+    if (isSending || !retryPayload) return;
+    setMessages((prev) =>
+      prev.map((msg) =>
+        msg.id === errorMsgId
+          ? {
+              ...msg,
+              text: 'Retrying request',
+              isLoading: true,
+              isError: false,
+            }
+          : msg
+      )
+    );
+    await sendChatRequest(retryPayload.text, retryPayload.attachment, errorMsgId);
+  };
+
   if (loading) {
-    return <div className="app-container" style={{ alignItems: 'center', justifyContent: 'center' }}>Loading...</div>;
+    return (
+      <div className="app-loading">
+        <div className="loading-spinner" />
+        <span>Loading workspace...</span>
+      </div>
+    );
   }
 
   if (!user) {
@@ -206,22 +304,45 @@ function App() {
 
   return (
     <div className="app-container">
+      {sidebarOpen && (
+        <div
+          className="sidebar-backdrop"
+          onClick={() => setSidebarOpen(false)}
+          aria-hidden="true"
+        />
+      )}
+
       <Sidebar
         user={user}
         refreshTrigger={refreshTrigger}
         chatSessions={chatSessions}
         sessionsLoading={sessionsLoading}
         activeSessionId={activeSessionId}
+        activeAttachmentFilename={attachment?.filename || null}
+        isOpen={sidebarOpen}
+        onClose={() => setSidebarOpen(false)}
         onSelectSession={handleSelectSession}
         onNewChat={handleNewChat}
         onDeleteSession={handleDeleteSession}
+        onSelectDocument={handleSelectDocument}
+        onNotify={addToast}
       />
+
       <ChatArea
         messages={messages}
+        messagesLoading={messagesLoading}
+        isSending={isSending}
+        attachment={attachment}
+        setAttachment={setAttachment}
         onSendMessage={handleSendMessage}
-        user={user}
-        onDocumentAdded={() => setRefreshTrigger(p => p + 1)}
+        onRetryMessage={handleRetryMessage}
+        onNewChat={handleNewChat}
+        onOpenSidebar={() => setSidebarOpen(true)}
+        onDocumentAdded={() => setRefreshTrigger((p) => p + 1)}
+        onNotify={addToast}
       />
+
+      <ToastContainer toasts={toasts} onDismiss={dismissToast} />
     </div>
   );
 }
