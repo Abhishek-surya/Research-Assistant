@@ -37,6 +37,8 @@ def _is_retryable_error(err: Exception) -> bool:
         "api_key",
         "permission_denied",
         "invalid_argument",
+        "perday",
+        "per day",
     )
     if any(token in msg for token in non_retryable):
         return False
