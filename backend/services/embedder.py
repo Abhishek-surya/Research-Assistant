@@ -6,6 +6,7 @@ matches the existing Firestore vector index while keeping local RAM at 0 MB.
 import logging
 import math
 import os
+import re
 import time
 from google.genai import types
 from services.gemini_client import get_gemini_client
@@ -27,11 +28,52 @@ def _l2_normalize(vector: list[float]) -> list[float]:
 
 def _is_retryable_error(err: Exception) -> bool:
     msg = str(err).lower()
-    non_retryable = ("400", "401", "403", "404", "api_key", "permission_denied", "invalid_argument")
+    err_type = type(err).__name__.lower()
+    non_retryable = (
+        "400",
+        "401",
+        "403",
+        "404",
+        "api_key",
+        "permission_denied",
+        "invalid_argument",
+    )
     if any(token in msg for token in non_retryable):
         return False
-    retryable = ("429", "500", "502", "503", "504", "resource_exhausted", "unavailable", "timeout", "deadline")
-    return any(token in msg for token in retryable)
+
+    retryable_tokens = (
+        "429",
+        "500",
+        "502",
+        "503",
+        "504",
+        "resource_exhausted",
+        "unavailable",
+        "timeout",
+        "deadline",
+        "connection reset",
+        "connection aborted",
+        "broken pipe",
+        "eof",
+        "readerror",
+        "connecterror",
+        "remoteprotocolerror",
+    )
+    return any(token in msg or token in err_type for token in retryable_tokens)
+
+
+def _retry_delay_seconds(err: Exception, attempt: int) -> float:
+    msg = str(err)
+    lower = msg.lower()
+    if "429" in msg or "resource_exhausted" in lower:
+        # Respect server-suggested retryDelay / "Please retry in Xs"
+        match = re.search(r"retry in (\d+(?:\.\d+)?)s", lower) or re.search(
+            r"retrydelay[\"':\s]+(\d+)s", lower
+        )
+        if match:
+            return min(max(float(match.group(1)) + 2.0, 10.0), 65.0)
+        return 61.0 if "minute" in lower or "free_tier" in lower else min(2 ** (attempt + 2), 30.0)
+    return float(min(2 ** (attempt + 1), 16))
 
 
 def _embed_with_retry(contents: str | list[str], task_type: str) -> list[list[float]]:
@@ -57,13 +99,14 @@ def _embed_with_retry(contents: str | list[str], task_type: str) -> list[list[fl
             if not _is_retryable_error(exc) or attempt == MAX_RETRIES - 1:
                 logger.error("[EMBEDDER] Embedding failed (%s): %s", type(exc).__name__, exc)
                 raise
-            delay = min(2 ** (attempt + 1), 16)
+            delay = _retry_delay_seconds(exc, attempt)
             logger.warning(
-                "[EMBEDDER] Transient error (attempt %d/%d), retrying in %ds: %s",
+                "[EMBEDDER] Transient error (%s, attempt %d/%d), retrying in %.1fs: %s",
+                type(exc).__name__,
                 attempt + 1,
                 MAX_RETRIES,
                 delay,
-                exc,
+                str(exc)[:180],
             )
             time.sleep(delay)
 

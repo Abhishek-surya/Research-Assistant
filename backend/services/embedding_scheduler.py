@@ -1,12 +1,13 @@
 """Background embedding processor for document chunks.
 
 Fetches chunks with status='new' or 'embedding_failed' from Firestore,
-generates 384-dim Gemini embeddings in safe batches, updates Firestore vectors,
-and keeps user_documents metadata status synchronized.
+generates 384-dim Gemini embeddings with Free-Tier-friendly pacing,
+updates Firestore vectors in batches, and synchronizes user_documents metadata.
 """
 import logging
+import os
 import threading
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import time
 from datetime import datetime, timezone
 from typing import Optional
 from firebase_admin import firestore
@@ -17,9 +18,10 @@ from services.document_store import refresh_document_status, update_document_sta
 
 logger = logging.getLogger(__name__)
 
-BATCH_SIZE = 50           # Safe batch size per Gemini embed_content request (max 100)
+BATCH_SIZE = 40
 MAX_TOTAL_PER_RUN = 1000
-MAX_PARALLEL_CALLS = 2
+# Gemini Free Tier allows 100 embed items/min; pace large runs to stay safely below quota.
+FREE_TIER_ITEMS_PER_WINDOW = int(os.environ.get("EMBED_RPM_BUDGET", "80"))
 
 _scheduler_lock = threading.Lock()
 
@@ -98,7 +100,7 @@ def _embed_and_save_batch(batch_docs: list, db) -> tuple[int, int, set[tuple[str
 
 
 def process_pending_chunks() -> dict:
-    """Embed unprocessed chunks in parallel batches without overlapping runs."""
+    """Embed unprocessed chunks sequentially with quota-aware pacing."""
     if not _scheduler_lock.acquire(blocking=False):
         logger.info("[Scheduler] Run already in progress; skipping duplicate trigger.")
         return {"processed": 0, "success": 0, "failed": 0, "skipped": True}
@@ -112,56 +114,53 @@ def process_pending_chunks() -> dict:
         total_seen = 0
         seen_ids: set[str] = set()
         all_affected_docs: set[tuple[str, str]] = set()
+        window_items = 0
+        window_start = time.monotonic()
 
         logger.info("[Scheduler] Starting Gemini embedding run (%s)...", EMBEDDING_MODEL)
 
         while total_seen < MAX_TOTAL_PER_RUN:
             pending = []
-            window_limit = BATCH_SIZE * MAX_PARALLEL_CALLS
-
             for status in ("new", "embedding_failed"):
                 docs = (
                     collection.where(filter=FieldFilter("status", "==", status))
-                    .limit(window_limit)
+                    .limit(BATCH_SIZE)
                     .stream()
                 )
                 for doc in docs:
                     if doc.id not in seen_ids:
                         seen_ids.add(doc.id)
                         pending.append(doc)
-                    if len(pending) >= window_limit:
+                    if len(pending) >= BATCH_SIZE:
                         break
-                if len(pending) >= window_limit:
+                if len(pending) >= BATCH_SIZE:
                     break
 
             if not pending:
                 break
 
+            # Pace requests if this run approaches the per-minute Free Tier item budget
+            if window_items + len(pending) > FREE_TIER_ITEMS_PER_WINDOW and window_items > 0:
+                elapsed = time.monotonic() - window_start
+                if elapsed < 62.0:
+                    sleep_s = 62.0 - elapsed
+                    logger.info(
+                        "[Scheduler] Pacing %.1fs to stay within Gemini Free Tier embedding quota...",
+                        sleep_s,
+                    )
+                    time.sleep(sleep_s)
+                window_items = 0
+                window_start = time.monotonic()
+
             total_seen += len(pending)
-            sub_batches = [
-                pending[i : i + BATCH_SIZE] for i in range(0, len(pending), BATCH_SIZE)
-            ]
+            s, f, affected = _embed_and_save_batch(pending, db)
+            total_success += s
+            total_fail += f
+            window_items += len(pending)
+            all_affected_docs.update(affected)
 
-            with ThreadPoolExecutor(max_workers=MAX_PARALLEL_CALLS) as executor:
-                futures = [
-                    executor.submit(_embed_and_save_batch, batch, db)
-                    for batch in sub_batches
-                ]
-                for future in as_completed(futures):
-                    try:
-                        s, f, affected = future.result()
-                        total_success += s
-                        total_fail += f
-                        all_affected_docs.update(affected)
-                    except Exception as exc:
-                        logger.error("[Scheduler] Parallel batch crashed: %s", exc)
-                        total_fail += BATCH_SIZE
-
-            # Avoid spinning endlessly if all fetched chunks just failed again in this run
-            if total_success == 0 and total_fail > 0:
-                break
-
-            if len(pending) < window_limit:
+            # Stop early if an entire batch fails even after embedder retries
+            if s == 0 and f > 0:
                 break
 
         for user_email, filename in all_affected_docs:
@@ -206,7 +205,7 @@ def requeue_user_chunks(
     to_reset = []
     affected_files: set[str] = set()
 
-    for doc in query.stream():
+    for doc in query.select(["status", "embedding_model", "filename", "document_name"]).stream():
         data = doc.to_dict()
         status = data.get("status", "new")
         model = data.get("embedding_model")

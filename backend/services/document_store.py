@@ -218,6 +218,7 @@ def refresh_document_status(user_email: str, filename: str, target_model: str) -
         db.collection("document_chunks")
         .where(filter=FieldFilter("user_email", "==", user_email))
         .where(filter=FieldFilter("filename", "==", filename))
+        .select(["status", "error", "embedding_model"])
         .stream()
     )
 
